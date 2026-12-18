@@ -1,0 +1,17 @@
+# secrets
+.env
+surfshark.conf
+
+# logs and runtime files
+*.log
+.restarting
+
+# downloaded binaries (wireproxy)
+bin/
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
