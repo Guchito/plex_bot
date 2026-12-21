@@ -17,9 +17,11 @@ def load_env(path):
             os.environ.setdefault(k.strip(), v.strip().strip("'\""))
 
 
+# --- configuration, read once at startup from .env / the environment ---
 load_env(Path(__file__).with_name(".env"))
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-ALLOWED = {int(x) for x in os.environ.get("TELEGRAM_USER_IDS", "").split(",") if x.strip()}
+# only these Telegram user ids may talk to the bot; everyone else is ignored
+ALLOWED ={int(x) for x in os.environ.get("TELEGRAM_USER_IDS", "").split(",") if x.strip()}
 MOVIES = Path(os.environ.get("PLEX_MOVIES_DIR", "~/Movies/Plex")).expanduser()
 PLEX_URL = os.environ.get("PLEX_URL", "http://localhost:32400")
 PLEX_TOKEN = os.environ.get("PLEX_TOKEN")
@@ -31,28 +33,31 @@ VIDEO = (".mp4", ".mkv", ".avi", ".m4v", ".mov", ".mpeg", ".mpg", ".ogv")
 pending = {}  # chat_id -> ("pick", results) or ("kind", item)
 active = {}  # chat_id -> running download jobs: {"stop", "name", "size", "done", "t0"}
 PLEX_APP = "Plex Media Server"  # runs as the same user as this bot
+# (command, description) pairs: registered as Telegram's "Menu" and listed in HELP
 COMMANDS = [("menu", "🎛 Control panel"), ("status", "📊 Downloads, VPN and Plex"), ("disk", "💾 Free space"),
             ("cancel", "⏹ Stop running downloads"), ("vpn", "🔒 Restart the VPN"),
             ("plex_restart", "🎬 Restart Plex"), ("plex_stop", "⏹ Stop Plex"), ("plex_start", "▶️ Start Plex"),
             ("restart_bot", "🤖 Restart this bot"), ("restart_mac", "🖥 Restart the Mac mini"),
             ("site_url", "🔗 Show or change the torrent site")]
+# control panel button rows: (label, command the tap sends)
 PANEL = [[("📊 Status", "/status"), ("💾 Disk", "/disk")],
          [("⏹ Cancel downloads", "/cancel")],
          [("🎬 Restart Plex", "/plex_restart")],
          [("▶️ Start Plex", "/plex_start"), ("⏹ Stop Plex", "/plex_stop")],
          [("🔒 Restart VPN", "/vpn"), ("🔗 Torrent site", "/site_url")],
          [("🤖 Restart bot", "/restart_bot"), ("🖥 Restart Mac", "/restart_mac")]]
-HELP = "🎛 Control panel\n\nSend me a movie or show title to search, or tap an action:"
 REBOOT = ["/usr/bin/sudo", "-n", "/sbin/shutdown", "-r", "now"]  # allowed by /etc/sudoers.d/plexbot
 REBOOT_DELAY = 5  # lets the main loop confirm the message to Telegram, so it isn't replayed after the restart
 BACK_NOTE = Path(__file__).with_name(".restarting")  # chat to tell "back online" after a planned restart
 EXIT = os._exit  # launchd (KeepAlive) starts the bot again
 HELP = "Send me a title to search, a magnet link or a .torrent file.\n" +"\n".join(f"/{c} - {d}" for c, d in COMMANDS)
+# answers to "movie or show?" (English and Spanish) -> kind
 KINDS = {"1": "movie", "movie": "movie", "film": "movie", "pelicula": "movie", "película": "movie",
          "2": "show", "show": "show", "tv": "show", "serie": "show", "series": "show"}
 
 
 def get_json(url, data=None, timeout=60):
+    """GET url (or POST data as a form when given) and parse the JSON reply."""
     body = urllib.parse.urlencode(data).encode() if data else None
     with urllib.request.urlopen(url, body, timeout=timeout) as r:
         return json.load(r)
@@ -68,15 +73,17 @@ def send(chat, text, buttons=None):
 
 
 def safe_name(s):
+    """Strip characters that are illegal or risky in file names (also blocks ../ path tricks)."""
     return re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", s).strip(" .") or "Untitled"
 
 
 def plex_name(item):
+    """'Title (Year)', the naming Plex uses to match movies; just 'Title' without a year."""
     t = safe_name(item["title"])
     return f"{t} ({item['year']})" if item["year"] else t
 
 
-SXE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})")
+SXE = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})")  # season/episode tag such as S01E02
 
 
 def dest_for(item, kind, ext):
@@ -91,12 +98,13 @@ def dest_for(item, kind, ext):
 
 
 def ask_kind(chat, item):
+    """Ask movie or show; the answer arrives as the next message and handle() picks it up from pending."""
     pending[chat] = ("kind", item)
     send(chat, f"{plex_name(item)}\nIs this a movie or a TV show?", [[("🎬 Movie", "movie"), ("📺 TV show", "show")]])
 
 
 class Cancelled(Exception):
-    pass
+    """Raised inside a download thread once the user sends /cancel."""
 
 
 def cleanup(tmp, dest):
@@ -112,13 +120,15 @@ def cleanup(tmp, dest):
             break
 
 
-FFMPEG, FFPROBE = "/opt/homebrew/bin/ffmpeg", "/opt/homebrew/bin/ffprobe"  # launchd's PATH has no Homebrew
+# --- making files play on the TVs without Plex transcoding ---
+FFMPEG, FFPROBE ="/opt/homebrew/bin/ffmpeg", "/opt/homebrew/bin/ffprobe"  # launchd's PATH has no Homebrew
 TV_AUDIO = {"aac", "ac3", "eac3", "mp3"}  # direct-plays on the LG and the Apple TV; DTS/TrueHD make Plex transcode
 TV_VIDEO = {"h264", "hevc", "mjpeg", "png"}  # mjpeg/png = cover art
 MUX = {".mkv": "matroska", ".mp4": "mp4", ".m4v": "mp4", ".mov": "mov"}  # kept as-is; other containers become .mkv
 
 
 def probe(path):
+    """List the file's streams (video/audio/subtitle) with codec and channel count, via ffprobe."""
     r = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "stream=codec_type,codec_name,channels",
                         "-of", "json", str(path)], capture_output=True, text=True, check=True)
     return json.loads(r.stdout)["streams"]
@@ -131,6 +141,7 @@ def audio_fix_cmd(src, out, fmt, streams):
     bad = [i for i, s in enumerate(audio) if s.get("codec_name") not in TV_AUDIO]
     if not bad:
         return None
+    # keep every video, audio and subtitle stream (and mkv attachments such as fonts), copied by default
     cmd = [FFMPEG, "-v", "error", "-nostats", "-nostdin", "-y", "-i", str(src),
            "-map", "0:v", "-map", "0:a", "-map", "0:s?"] + (["-map", "0:t?"] if fmt == "matroska" else []) + ["-c", "copy"]
     for i in bad:
@@ -141,6 +152,7 @@ def audio_fix_cmd(src, out, fmt, streams):
 
 
 def run_cancellable(cmd, job):
+    """Run cmd, checking every half second whether the job was cancelled; kill it if so."""
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     while p.poll() is None:
         if job["stop"].is_set():
@@ -170,13 +182,13 @@ def tv_ready(job, tmp, dest):
             out.rename(final)
             tmp.unlink()
             return final, note + "\n🔊 Audio converted to EAC3 so it plays without transcoding."
-    except BaseException as e:
+    except BaseException as e:  # BaseException so a cancel also removes the half-written .fix file
         if out:
             out.unlink(missing_ok=True)
         if isinstance(e, Cancelled):
             raise
         note += f"\n⚠️ Couldn't convert the audio, kept the original: {e}"
-    tmp.rename(dest)
+    tmp.rename(dest)  # nothing to convert, or conversion failed: use the download as-is
     return dest, note
 
 
@@ -190,22 +202,28 @@ WG_CONF = "/etc/wireguard/torrent.conf"  # root-owned; its own Surfshark key, so
 TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 os.environ["TAILSCALE_BE_CLI"] = "1"  # without a terminal (launchd) the app binary tries to open its GUI instead
 TUNNEL_WAIT = 30  # seconds for the tunnel to pass traffic (first handshake, DNS)
+# shared tunnel state: how many torrents use it, its interface and IP, and whether Tailscale was on before
 tunnel = {"users": 0, "iface": None, "ip": None, "tailscale": False}
 tunnel_lock = threading.Lock()
+# qBittorrent states meaning the download is complete (it's seeding or checking finished data)
 QB_DONE = {"uploading", "pausedUP", "stoppedUP", "queuedUP", "stalledUP", "checkingUP", "forcedUP"}
 QB_WAIT, TORRENT_POLL = 30, 10  # x2s for qBittorrent to start; seconds between progress checks
+# where a release name stops being the title: a year, S01/S01E02, 1080p, or "complete"/"season"/"temporada"
 REL = re.compile(r"[ ._\[(-]+(?:((?:19|20)\d\d)\b|[Ss]\d{1,2}(?:[Ee]\d+)?\b|\d{3,4}p\b|(?:complete|temporada|season)\b)", re.I)
 
 
 def parse_release(name):
     """'Nueve.Reinas.2000.1080p.BluRay-X' -> {'title': 'Nueve Reinas', 'year': '2000'}."""
     name = re.sub(r"\.torrent$", "", name, flags=re.I)
+    # first marker, skipping "years" more than a year ahead: 'Blade Runner 2049 (2017)' cuts at 2017
+    # (a number at the very start, as in '2001.A.Space...', never matches: REL needs a separator before it)
     m = next((m for m in REL.finditer(name) if not m.group(1) or int(m.group(1)) <= time.localtime().tm_year + 1), None)
     title = re.sub(r"[._]+", " ", name[:m.start()] if m else name).strip()
     return {"title": title or name, "year": (m and m.group(1)) or ""}
 
 
 def multipart(fields, files):
+    """Encode a multipart/form-data body (to upload a .torrent file). Returns (body, Content-Type)."""
     b = uuid.uuid4().hex
     out = b"".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items())
     out += b"".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="x.torrent"\r\n'
@@ -214,6 +232,8 @@ def multipart(fields, files):
 
 
 def qb(path, data=None, files=None):
+    """Call qBittorrent's Web API. Form POST with data, multipart with files, GET with neither.
+    Returns parsed JSON, or the plain text reply (e.g. 'Ok.')."""
     body, ctype = multipart(data or {}, files) if files is not None else (
         urllib.parse.urlencode(data).encode() if data else None, "application/x-www-form-urlencoded")
     req = urllib.request.Request(f"{QB_URL}/api/v2/{path}", body, {"Content-Type": ctype} if body else {})
@@ -263,6 +283,7 @@ def tailscale_running():
 
 
 def wg(action):
+    """wg-quick up/down on the torrent tunnel config, through the sudo rule."""
     return subprocess.run(WG + [action, WG_CONF], capture_output=True, text=True, timeout=60)
 
 
@@ -281,11 +302,11 @@ def vpn_up():
     """Start the full Surfshark tunnel (UDP and DHT work through it) for one more torrent.
     Returns (utun name, public IP)."""
     with tunnel_lock:
-        if not tunnel["users"]:
+        if not tunnel["users"]:  # first torrent: open the tunnel; later ones reuse it
             tunnel["tailscale"] = tailscale_running()
             wg("down")  # left over from a crash? start clean
             r = wg("up")
-            m = re.search(r"Interface for \S+ is (utun\d+)", r.stderr)
+            m = re.search(r"Interface for \S+ is (utun\d+)", r.stderr)  # macOS picks the utun number
             if r.returncode or not m:
                 raise RuntimeError(f"the Surfshark tunnel didn't start: {r.stderr.strip()[-300:]}{vpn_close()}")
             tunnel["iface"], tunnel["ip"] = m.group(1), tunnel_ip(m.group(1))
@@ -306,7 +327,7 @@ def vpn_close():
     r = wg("down")
     if r.returncode and "is not a WireGuard interface" not in r.stderr:
         note += f"\n⚠️ Surfshark tunnel didn't stop: {r.stderr.strip()[-200:]}"
-    if tunnel["tailscale"] and not tailscale_running():
+    if tunnel["tailscale"] and not tailscale_running():  # the tunnel can knock Tailscale off
         r = subprocess.run([TAILSCALE, "up"], capture_output=True, text=True, timeout=60)
         if r.returncode or not tailscale_running():
             note += f"\n⚠️ Tailscale didn't come back: {(r.stderr or r.stdout).strip()[-200:]}"
@@ -339,7 +360,7 @@ def place_torrent(job, item, kind, t, files):
         raise RuntimeError("no video file in the torrent")
     if kind == "movie":
         picks = [(max(vids, key=lambda v: v[1])[0], item)]  # largest = the film, not extras
-    else:
+    else:  # every episode file becomes its own Plex item, named after its SxxEyy
         show, picks = item["title"], []
         for v, _ in vids:
             m = SXE.search(v.name)
@@ -353,7 +374,7 @@ def place_torrent(job, item, kind, t, files):
             notes += f"\nAlready in Plex: {dest.name}"
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(dest.name + ".part")
+        tmp = dest.with_name(dest.name + ".part")  # Plex ignores .part until tv_ready renames it
         shutil.move(src, tmp)
         try:
             notes += tv_ready(job, tmp, dest)[1]
@@ -369,6 +390,9 @@ def place_torrent(job, item, kind, t, files):
 
 
 def download(chat, item, kind):
+    """Runs in its own thread: tunnel up, add the torrent, wait for it, move it into Plex, tunnel down.
+    item["torrent"] is a magnet link (str) or a .torrent file's bytes."""
+    # the unique tag lets us find this torrent in qBittorrent among any others
     name, tag = plex_name(item), f"plexbot{time.time_ns()}"
     job = {"stop": threading.Event(), "name": name, "size": 0, "done": 0, "t0": time.time()}
     active.setdefault(chat, []).append(job)
@@ -396,7 +420,7 @@ def download(chat, item, kind):
         else:
             qb("torrents/add", {**fields, "urls": src}, {})
         send(chat, f"Torrent started: {name}. I'll message you when it's in Plex. /cancel to stop.")
-        misses = 0
+        misses = 0  # qBittorrent may take a moment to list a new torrent; give up after a few empty polls
         while True:
             if job["stop"].is_set():
                 raise Cancelled
@@ -419,10 +443,10 @@ def download(chat, item, kind):
         item = {**item, **parse_release(t["name"])} if item["title"] == "Torrent" else item  # magnet had no name
         note = place_torrent(job, item, kind, t, files)
         section = PLEX_SECTION if kind == "movie" else PLEX_SHOWS_SECTION
-        if PLEX_TOKEN and section:
+        if PLEX_TOKEN and section:  # ask Plex to scan now instead of waiting for its next scheduled scan
             urllib.request.urlopen(f"{PLEX_URL}/library/sections/{section}/refresh?X-Plex-Token={PLEX_TOKEN}", timeout=30)
         send(chat, f"Added to Plex ✅ {name}{note}")
-    except Cancelled:
+    except Cancelled:  # remove the torrent and its partial data from qBittorrent
         try:
             for t in qb("torrents/info?" + urllib.parse.urlencode({"tag": tag})):
                 qb("torrents/delete", {"hashes": t["hash"], "deleteFiles": "true"})
@@ -437,6 +461,8 @@ def download(chat, item, kind):
 # -----------------------------------------------------------------------------
 
 
+# --- control panel commands: VPN, status, disk, Plex, restarts ---
+# The "VPN" here is wireproxy, a separate always-on proxy for the bot's own web traffic (searches).
 VPN_JOB = "com.plexbot.wireproxy"  # launchd label of the wireproxy job
 VPN_WAIT = 5  # seconds for the WireGuard handshake after a restart
 
@@ -459,10 +485,12 @@ def restart_vpn(chat):
 
 
 def human(b):
+    """Bytes as TB, GB or MB."""
     return f"{b / 2**40:.2f} TB" if b >= 2**40 else f"{b / 2**30:.0f} GB" if b >= 2**30 else f"{b >> 20} MB"
 
 
 def status_text():
+    """/status: progress of every download (speed averaged since start), then VPN, tunnel, Plex, Tailscale."""
     lines = []
     for j in (j for jobs in active.values() for j in jobs):
         rate = j["done"] / max(time.time() - j["t0"], 1)
@@ -471,7 +499,7 @@ def status_text():
         lines.append(f"⬇️ {j['name']}: {pct} ({j['done'] >> 20}/{j['size'] >> 20} MB) at {int(rate) >> 10} KB/s{left}")
     lines = lines or ["No downloads running."]
     try:
-        ip = urllib.request.urlopen("https://api.ipify.org", timeout=10).read().decode()
+        ip = urllib.request.urlopen("https://api.ipify.org", timeout=10).read().decode()  # urllib uses HTTPS_PROXY
         lines.append(f"🔒 VPN: up ({ip})" if os.environ.get("HTTPS_PROXY") else f"⚠️ VPN: not configured, public IP {ip}")
     except Exception as e:
         lines.append(f"⚠️ VPN: not passing traffic ({e})")
@@ -484,6 +512,7 @@ def status_text():
 
 
 def plex_up():
+    """True if Plex answers on its /identity endpoint."""
     try:
         urllib.request.urlopen(f"{PLEX_URL}/identity", timeout=5)
         return True
@@ -492,6 +521,7 @@ def plex_up():
 
 
 def disk_text():
+    """/disk: free space on the drive(s) holding the Plex libraries."""
     seen, lines = set(), []
     for d in (MOVIES, SHOWS):
         if not d:
@@ -509,6 +539,7 @@ def disk_text():
 
 
 def plex_stop():
+    """Ask Plex to quit, wait up to 30 s for it to exit, then force it."""
     subprocess.run(["/usr/bin/pkill", "-x", PLEX_APP])
     for _ in range(30):
         if subprocess.run(["/usr/bin/pgrep", "-xq", PLEX_APP]).returncode:
@@ -518,6 +549,7 @@ def plex_stop():
 
 
 def plex_ctl(chat, action):
+    """action is 'restart', 'stop' or 'start'. Start waits until Plex answers."""
     try:
         send(chat, {"restart": "Restarting Plex…", "stop": "Stopping Plex…", "start": "Starting Plex…"}[action])
         if action in ("stop", "restart"):
@@ -540,6 +572,7 @@ PLEX_WAIT = 30  # x2s to wait for Plex to answer after start
 
 
 def reboot(chat):
+    """Restart the Mac. The note written first makes the bot say 'Back online' once it's up again."""
     BACK_NOTE.write_text(str(chat))
     r = subprocess.run(REBOOT, capture_output=True, text=True)
     if r.returncode:  # on success the Mac is going down; nothing more to say
@@ -562,7 +595,7 @@ def browse(url, fn):
             browser.close()
 
 
-
+# --- torrent site search ---
 SITE_URL = os.environ.get("SITE_URL")
 SITE_MAX = 10  # results offered as buttons
 
@@ -576,6 +609,7 @@ def site_search(query):
             page.locator("tr a[href^='magnet:']").first.wait_for(timeout=15000)
         except Exception:  # Playwright's TimeoutError: no results
             return []
+        # runs in the page: one {name, magnet, size, seeds} per result row that has a magnet link
         return page.eval_on_selector_all("tr:has(a[href^='magnet:'])", """rows => rows.map(r => {
             const td = r.querySelectorAll('td'), a = r.querySelector("a[href*='/torrent/']");
             return {name: (a || td[1]).textContent.trim(), magnet: r.querySelector("a[href^='magnet:']").href,
@@ -602,6 +636,7 @@ def set_site_url(chat, url):
 
 
 def site_find(chat, query):
+    """Search the site and offer the results as numbered buttons; the pick comes back through handle()."""
     if not query:
         return send(chat, "Send me a title to search.")
     if not SITE_URL:
@@ -617,11 +652,12 @@ def site_find(chat, query):
     if not rows:
         return send(chat, f"No torrents found for “{query}”.")
     pending[chat] = ("pick", [{**parse_release(r["name"]), "torrent": r["magnet"]} for r in rows])
-    send(chat, "Which one? (size · seeders · name)",
+    send(chat, "Which one? (size · seeders · name)",  # labels cut to 64 chars to keep the buttons readable
          [[(f"{i}. {r['size']} · {r['seeds']}🌱 · {r['name']}"[:64], str(i))] for i, r in enumerate(rows, 1)])
 
 
 def restart_bot(chat):
+    """Exit; launchd starts the bot again and announce_back() reports it."""
     BACK_NOTE.write_text(str(chat))
     EXIT(0)
 
@@ -634,20 +670,25 @@ def announce_back():
         send(chat, "Back online ✅")
 
 
+# --- Telegram message routing ---
 def handle(msg):
+    """Route one message (or a button tap, passed in as text). Order: .torrent file, magnet link,
+    commands, then the answer to a pending question, and anything left over is a new search.
+    Slow work runs in threads so the polling loop keeps answering."""
     chat, uid = msg["chat"]["id"], msg.get("from", {}).get("id")
     if uid not in ALLOWED:
         return print(f"ignored message from user id {uid}", flush=True)
     doc, text = msg.get("document") or {}, msg.get("text", "").strip()
-    if doc.get("file_name", "").lower().endswith(".torrent"):
-        path = get_json(API + "getFile", {"file_id": doc["file_id"]})["result"]["file_path"]
+    if doc.get("file_name", "").lower().endswith(".torrent"):  # download the file from Telegram's servers
+        path =get_json(API + "getFile", {"file_id": doc["file_id"]})["result"]["file_path"]
         with urllib.request.urlopen(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=60) as r:
             return ask_kind(chat, {**parse_release(doc["file_name"]), "torrent": r.read()})
-    if text.lower().startswith("magnet:?"):
-        dn = urllib.parse.parse_qs(urllib.parse.urlparse(text).query).get("dn", ["Torrent"])[0]
+    if text.lower().startswith("magnet:?"):  # dn= is the magnet's display name, if it has one
+        dn =urllib.parse.parse_qs(urllib.parse.urlparse(text).query).get("dn", ["Torrent"])[0]
         return ask_kind(chat, {**parse_release(dn), "torrent": text})
     if not text:
         return
+    # '/status@my_bot args' -> '/status' (groups add the bot's name); plain text is kept whole
     cmd = text.split()[0].lower().split("@")[0] if text.startswith("/") else text.lower()
     if cmd in ("/cancel", "cancel"):
         pending.pop(chat, None)
@@ -677,7 +718,7 @@ def handle(msg):
                     [[("✅ Yes, restart", "yes"), ("✖️ Cancel", "no")]])
     if text.startswith("/"):  # /start, /help, unknown commands
         return send(chat, HELP, PANEL)
-    state, data = pending.pop(chat, (None, None))
+    state, data = pending.pop(chat, (None, None))  # a question is answered once, whatever the reply
     if state == "reboot":  # anything but a timely yes cancels it
         if cmd in ("yes", "si", "sí") and time.time() - data < 60:
             send(chat, "Restarting the Mac mini… I'll be back in a few minutes.")
@@ -696,6 +737,7 @@ def handle(msg):
 
 
 def handle_button(q):
+    """A tap on an inline button: treat its data as if the user had typed it."""
     if q.get("from", {}).get("id") not in ALLOWED:
         return
     get_json(API + "answerCallbackQuery", {"callback_query_id": q["id"]})  # stops the button's spinner
@@ -711,6 +753,7 @@ def handle_button(q):
 
 
 def main():
+    """Startup chores, then long-poll Telegram for updates forever."""
     if not TOKEN:
         sys.exit("Set TELEGRAM_TOKEN (from @BotFather).")
     if not ALLOWED:
@@ -730,8 +773,9 @@ def main():
     offset = 0
     while True:
         try:
+            # long poll: Telegram holds the request up to 50 s until something arrives
             for u in get_json(API + f"getUpdates?timeout=50&offset={offset}", timeout=70)["result"]:
-                offset = u["update_id"] + 1
+                offset = u["update_id"] + 1  # confirms this update so it isn't sent again
                 if "message" in u:
                     handle(u["message"])
                 elif "callback_query" in u:
@@ -742,6 +786,8 @@ def main():
 
 
 def test():
+    """Self-check (python3 bot.py --test). Fakes Telegram, qBittorrent, the tunnel and subprocesses;
+    only ffmpeg/ffprobe run for real."""
     import io, tempfile
     assert safe_name('../a/b:c?') == "abc"
     assert safe_name(" ... ") == "Untitled"
