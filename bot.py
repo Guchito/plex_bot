@@ -18,10 +18,18 @@ def load_env(path):
 
 
 # --- configuration, read once at startup from .env / the environment ---
-load_env(Path(__file__).with_name(".env"))
+ENV_FILE = Path(__file__).with_name(".env")
+load_env(ENV_FILE)
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 # only these Telegram user ids may talk to the bot; everyone else is ignored
 ALLOWED ={int(x) for x in os.environ.get("TELEGRAM_USER_IDS", "").split(",") if x.strip()}
+# guests may search, download, /status, /disk and /cancel, but not run the admin commands below
+GUESTS = {int(x) for x in os.environ.get("TELEGRAM_GUEST_IDS", "").split(",") if x.strip()}
+ALLOWED |= GUESTS
+ADMIN_ONLY = {"/vpn", "/plex_restart", "/plex_stop", "/plex_start", "/restart_bot", "/restart_mac", "/site_url",
+              "/add_guest", "/add_admin"}
+# ponytail: one request per person per bot run, so a "Hola" spammer can't flood the admins
+asked = set()  # unknown user ids whose "Hola" was already sent to the admins
 MOVIES = Path(os.environ.get("PLEX_MOVIES_DIR", "~/Movies/Plex")).expanduser()
 PLEX_URL = os.environ.get("PLEX_URL", "http://localhost:32400")
 PLEX_TOKEN = os.environ.get("PLEX_TOKEN")
@@ -51,6 +59,9 @@ REBOOT_DELAY = 5  # lets the main loop confirm the message to Telegram, so it is
 BACK_NOTE = Path(__file__).with_name(".restarting")  # chat to tell "back online" after a planned restart
 EXIT = os._exit  # launchd (KeepAlive) starts the bot again
 HELP = "Send me a title to search, a magnet link or a .torrent file.\n" +"\n".join(f"/{c} - {d}" for c, d in COMMANDS)
+GUEST_HELP = "Send me a title to search, a magnet link or a .torrent file.\n" + "\n".join(
+    f"/{c} - {d}" for c, d in COMMANDS if "/" + c not in ADMIN_ONLY)
+GUEST_PANEL = PANEL[:2]  # status, disk, cancel
 # answers to "movie or show?" (English and Spanish) -> kind
 KINDS = {"1": "movie", "movie": "movie", "film": "movie", "pelicula": "movie", "película": "movie",
          "2": "show", "show": "show", "tv": "show", "serie": "show", "series": "show"}
@@ -677,6 +688,8 @@ def handle(msg):
     Slow work runs in threads so the polling loop keeps answering."""
     chat, uid = msg["chat"]["id"], msg.get("from", {}).get("id")
     if uid not in ALLOWED:
+        if uid and msg.get("text", "").strip(" !¡.").lower() == "hola":
+            return request_access(chat, msg["from"])
         return print(f"ignored message from user id {uid}", flush=True)
     doc, text = msg.get("document") or {}, msg.get("text", "").strip()
     if doc.get("file_name", "").lower().endswith(".torrent"):  # download the file from Telegram's servers
@@ -696,6 +709,14 @@ def handle(msg):
             job["stop"].set()
         n = len(active.get(chat, []))
         return send(chat, f"Cancelling {n} download(s)…" if n else "Nothing to cancel.")
+    guest = uid in GUESTS
+    if guest and cmd in ADMIN_ONLY:
+        return send(chat, "Sorry, only admins can use that command.")
+    if cmd in ("/add_guest", "/add_admin"):
+        arg = (text.split() + [""])[1]
+        if not arg.isdigit():
+            return send(chat, f"Usage: {cmd} <user id>")
+        return add_user(chat, uid, int(arg), cmd == "/add_guest")
     if cmd == "/vpn":
         return threading.Thread(target=restart_vpn, args=(chat,)).start()
     if cmd == "/status":
@@ -717,10 +738,10 @@ def handle(msg):
                     + (f" {n} running download(s) will be lost." if n else "") + "\nConfirm within 60 s.",
                     [[("✅ Yes, restart", "yes"), ("✖️ Cancel", "no")]])
     if text.startswith("/"):  # /start, /help, unknown commands
-        return send(chat, HELP, PANEL)
+        return send(chat, GUEST_HELP, GUEST_PANEL) if guest else send(chat, HELP, PANEL)
     state, data = pending.pop(chat, (None, None))  # a question is answered once, whatever the reply
     if state == "reboot":  # anything but a timely yes cancels it
-        if cmd in ("yes", "si", "sí") and time.time() - data < 60:
+        if cmd in ("yes", "si", "sí") and not guest and time.time() - data < 60:  # in a group, a guest can't confirm
             send(chat, "Restarting the Mac mini… I'll be back in a few minutes.")
             return threading.Timer(REBOOT_DELAY, reboot, args=(chat,)).start()
         send(chat, "Restart cancelled.")
@@ -734,6 +755,69 @@ def handle(msg):
             return threading.Thread(target=download, args=(chat, data, kind)).start()
     # anything else is a new search
     threading.Thread(target=site_find, args=(chat, text)).start()
+
+
+def try_send(chat, text, buttons=None):
+    """send() to someone who may never have opened a chat with the bot (Telegram refuses that)."""
+    try:
+        send(chat, text, buttons)
+    except Exception as e:
+        print(f"send to {chat}:", e, flush=True)
+
+
+def request_access(chat, user):
+    """An unknown user said "Hola": ask every admin, with buttons to let them in."""
+    uid = user["id"]
+    if uid in asked:
+        return
+    asked.add(uid)
+    who = " ".join(filter(None, [user.get("first_name"), user.get("last_name")])) or "Someone"
+    who += f" (@{user['username']})" if user.get("username") else ""
+    for admin in ALLOWED - GUESTS:
+        try_send(admin, f"👋 {who}, user id {uid}, wants to use the bot.",
+                 [[("➕ Add as guest", f"/add_guest {uid}"), ("👑 Add as admin", f"/add_admin {uid}")]])
+    try_send(chat, "Hola! I've asked the admins to let you in.")
+
+
+def add_user(chat, by, uid, as_guest):
+    """Add (or change the role of) a user, save it to .env and tell them."""
+    if uid == by:
+        return send(chat, "You can't change your own role.")
+    (GUESTS.add if as_guest else GUESTS.discard)(uid)
+    ALLOWED.add(uid)
+    asked.discard(uid)
+    save_users()
+    set_menu(uid)
+    role = "guest" if as_guest else "admin"
+    send(chat, f"Added {uid} as {role} ✅")
+    try_send(uid, f"You're in ✅ ({role}). Send me a title to search.", GUEST_PANEL if as_guest else PANEL)
+
+
+def save_users():
+    """Write the admin and guest lists back into .env, keeping every other line as it is."""
+    vals = {"TELEGRAM_USER_IDS": ",".join(map(str, sorted(ALLOWED - GUESTS))),
+            "TELEGRAM_GUEST_IDS": ",".join(map(str, sorted(GUESTS)))}
+    out = []
+    for line in ENV_FILE.read_text().splitlines() if ENV_FILE.exists() else []:
+        k = line.partition("=")[0].strip()
+        out.append(f"{k}={vals.pop(k)}" if k in vals else line)
+    ENV_FILE.write_text("\n".join(out + [f"{k}={v}" for k, v in vals.items()]) + "\n")
+
+
+GUEST_CMDS = json.dumps([{"command": c, "description": d} for c, d in COMMANDS if "/" + c not in ADMIN_ONLY])
+
+
+def set_menu(uid):
+    """A user's private chat id is their user id; groups keep the full menu. Guests get the short
+    menu; admins get any per-chat menu deleted, so a promoted guest sees the full one again."""
+    scope = json.dumps({"type": "chat", "chat_id": uid})
+    try:
+        if uid in GUESTS:
+            get_json(API + "setMyCommands", {"commands": GUEST_CMDS, "scope": scope})
+        else:
+            get_json(API + "deleteMyCommands", {"scope": scope})
+    except Exception as e:  # e.g. this user never opened a chat with the bot
+        print(f"menu for {uid}:", e, flush=True)
 
 
 def handle_button(q):
@@ -762,6 +846,8 @@ def main():
         get_json(API + "setMyCommands", {"commands": json.dumps([{"command": c, "description": d} for c, d in COMMANDS])})
     except Exception as e:
         print("setMyCommands:", e, flush=True)
+    for uid in ALLOWED:
+        set_menu(uid)
     try:
         announce_back()
     except Exception as e:
@@ -789,6 +875,8 @@ def test():
     """Self-check (python3 bot.py --test). Fakes Telegram, qBittorrent, the tunnel and subprocesses;
     only ffmpeg/ffprobe run for real."""
     import io, tempfile
+    global PLEX_TOKEN
+    PLEX_TOKEN = None  # never ask the real Plex (from .env) to scan during tests
     assert safe_name('../a/b:c?') == "abc"
     assert safe_name(" ... ") == "Untitled"
     assert plex_name({"title": "M/A*S*H", "year": "1970"}) == "MASH (1970)"
@@ -903,6 +991,49 @@ def test():
     assert sent[-1] == "Restart cancelled." and not calls
     msg("/restart_mac"); pending[1] = ("reboot", time.time() - 61); msg("yes")
     assert sent[-1] == "Restart cancelled." and not calls
+    # guests: admin commands refused, reduced help, can't confirm someone else's reboot
+    GUESTS.add(8); ALLOWED.add(8)
+    gmsg = lambda t: handle({"chat": {"id": 1}, "from": {"id": 8}, "text": t})
+    for c in ADMIN_ONLY:
+        gmsg(c)
+        assert sent[-1] == "Sorry, only admins can use that command." and not calls, c
+    gmsg("/help")
+    assert "/status" in sent[-1] and "/vpn" not in sent[-1] and btns[-1] == GUEST_PANEL
+    msg("/restart_mac"); gmsg("yes")
+    assert sent[-1] == "Restart cancelled." and not calls
+    GUESTS.discard(8)
+    # "Hola" from a stranger: admins get add buttons; a tap adds them and saves .env
+    global ENV_FILE
+    real_get_json, ENV_FILE = get_json, Path(tempfile.mkdtemp()) / ".env"
+    ENV_FILE.write_text("TELEGRAM_TOKEN=x\nTELEGRAM_USER_IDS=7\n# keep me\n")
+    menus = []
+    globals()["get_json"] = lambda url, data=None, timeout=60: menus.append((url.rsplit("/", 1)[1], data)) or {}
+    tos = []
+    globals()["send"] = lambda c, t, buttons=None: tos.append(c) or sent.append(t) or btns.append(buttons)
+    stranger = lambda t: handle({"chat": {"id": 99}, "from": {"id": 99, "first_name": "Ana", "username": "ana"}, "text": t})
+    stranger("hi")
+    assert not tos
+    stranger("¡Hola!")
+    assert 7 in tos and "Ana (@ana), user id 99" in sent[-2] and tos[-1] == 99
+    assert ("👑 Add as admin", "/add_admin 99") in btns[-2][0]
+    n = len(sent); stranger("hola"); assert len(sent) == n  # asked once per run
+    GUESTS.add(8)
+    gmsg("/add_admin 99")  # guests can't add people
+    assert sent[-1] == "Sorry, only admins can use that command." and 99 not in ALLOWED
+    msg("/add_guest 99")
+    assert 99 in GUESTS and 99 in ALLOWED and sent[-2] == "Added 99 as guest ✅" and tos[-1] == 99
+    env = lambda: dict(l.split("=", 1) for l in ENV_FILE.read_text().splitlines() if "=" in l)
+    ids = lambda k: set(env()[k].split(","))
+    assert ENV_FILE.read_text().startswith("TELEGRAM_TOKEN=x\nTELEGRAM_USER_IDS=") and "# keep me\n" in ENV_FILE.read_text()
+    assert ids("TELEGRAM_GUEST_IDS") == {"8", "99"} and "7" in ids("TELEGRAM_USER_IDS") and menus[-1][0] == "setMyCommands"
+    msg("/add_admin 99")
+    assert 99 not in GUESTS and {"7", "99"} <= ids("TELEGRAM_USER_IDS") and ids("TELEGRAM_GUEST_IDS") == {"8"}
+    assert menus[-1][0] == "deleteMyCommands"
+    msg("/add_guest 7"); assert sent[-1] == "You can't change your own role." and 7 not in GUESTS
+    msg("/add_guest abc"); assert sent[-1].startswith("Usage")
+    globals()["get_json"] = real_get_json
+    globals()["send"] = lambda c, t, buttons=None: sent.append(t) or btns.append(buttons)
+    ALLOWED.discard(99)
     subprocess.run = lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, "", "sudo: a password is required")
     msg("/restart_mac"); msg("si")
     time.sleep(0.1)

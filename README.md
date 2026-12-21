@@ -35,7 +35,9 @@ It is one Python file (`bot.py`). Apart from Playwright, which it uses for the s
 | `/restart_bot` | Restart the bot (launchd starts it again) |
 | `/restart_mac` | Reboot the Mac, after a confirmation |
 
-Only Telegram users listed in `TELEGRAM_USER_IDS` get a reply. Messages from anyone else are ignored.
+Only Telegram users listed in `TELEGRAM_USER_IDS` get a reply. Messages from anyone else are ignored. Users in `TELEGRAM_GUEST_IDS` can search, download, `/status`, `/disk` and `/cancel`, but not run `/vpn`, `/plex_*`, `/restart_*`, `/site_url` or `/add_*`.
+
+To join, a new person sends the bot "Hola". Every admin gets a message with their name and ID and two buttons, Add as guest and Add as admin. A tap adds them right away and saves the change to `.env`; no restart needed. Admins can also type `/add_guest <id>` or `/add_admin <id>`, which also changes the role of someone already added.
 
 ## Requirements
 
